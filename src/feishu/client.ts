@@ -6,6 +6,12 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import * as Lark from '@larksuiteoapi/node-sdk';
 import type { GatewayConfig } from '../config.js';
+import {
+  ManagedWebSocketSupervisor,
+  WS_HANDSHAKE_TIMEOUT_MS,
+  WS_PING_TIMEOUT_SEC,
+  type ManagedWsLifecycleCallbacks,
+} from './ws-resilience.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -247,7 +253,7 @@ async function extractVideoPosterTemp(videoPath: string): Promise<string | null>
 
 export class FeishuGatewayClient {
   readonly api: Lark.Client;
-  private wsClient: Lark.WSClient | null = null;
+  private wsSupervisor: ManagedWebSocketSupervisor | null = null;
   private readonly domain: Lark.Domain;
 
   constructor(private readonly config: GatewayConfig) {
@@ -721,17 +727,13 @@ export class FeishuGatewayClient {
 
   async startWebSocket(
     onMessage: (event: FeishuRawMessageReceiveEvent) => void | Promise<void>,
-    callbacks?: {
+    callbacks?: ManagedWsLifecycleCallbacks & {
       onCardAction?: (
         event: FeishuCardActionTriggerEvent,
       ) => FeishuCardCallbackResponse | void | Promise<FeishuCardCallbackResponse | void>;
-      onReady?: () => void;
-      onError?: (err: Error) => void;
-      onReconnecting?: () => void;
-      onReconnected?: () => void;
     },
   ): Promise<void> {
-    if (this.wsClient) {
+    if (this.wsSupervisor) {
       return;
     }
     const handlers: Record<string, (data: unknown) => Promise<unknown>> = {
@@ -765,26 +767,42 @@ export class FeishuGatewayClient {
 
     const dispatcher = new Lark.EventDispatcher({}).register(handlers);
 
-    this.wsClient = new Lark.WSClient({
-      appId: this.config.feishuAppId,
-      appSecret: this.config.feishuAppSecret,
-      domain: this.domain,
-      loggerLevel: Lark.LoggerLevel.info,
-      autoReconnect: true,
-      onReady: callbacks?.onReady,
-      onError: callbacks?.onError,
-      onReconnecting: callbacks?.onReconnecting,
-      onReconnected: callbacks?.onReconnected,
+    this.wsSupervisor = new ManagedWebSocketSupervisor({
+      eventDispatcher: dispatcher,
+      createClient: (wsCallbacks) =>
+        new Lark.WSClient({
+          appId: this.config.feishuAppId,
+          appSecret: this.config.feishuAppSecret,
+          domain: this.domain,
+          loggerLevel: Lark.LoggerLevel.info,
+          autoReconnect: true,
+          handshakeTimeoutMs: WS_HANDSHAKE_TIMEOUT_MS,
+          wsConfig: {
+            pingTimeout: WS_PING_TIMEOUT_SEC,
+          },
+          onReady: wsCallbacks.onReady,
+          onError: wsCallbacks.onError,
+          onReconnecting: wsCallbacks.onReconnecting,
+          onReconnected: wsCallbacks.onReconnected,
+        }),
+      callbacks: {
+        onReady: callbacks?.onReady,
+        onError: callbacks?.onError,
+        onReconnecting: callbacks?.onReconnecting,
+        onReconnected: callbacks?.onReconnected,
+        onWakeDetected: callbacks?.onWakeDetected,
+        onRecoveryScheduled: callbacks?.onRecoveryScheduled,
+      },
     });
 
-    await this.wsClient.start({ eventDispatcher: dispatcher });
+    await this.wsSupervisor.start();
   }
 
   stopWebSocket(): void {
-    if (!this.wsClient) {
+    if (!this.wsSupervisor) {
       return;
     }
-    this.wsClient.close({ force: true });
-    this.wsClient = null;
+    this.wsSupervisor.stop();
+    this.wsSupervisor = null;
   }
 }

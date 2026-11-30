@@ -155,12 +155,24 @@ export class FeishuAcpGateway {
       `[gateway] 默认工作目录: ${this.config.defaultCwd} | 群聊需要@: ${this.config.groupRequireMention ? '是' : '否'} | 代码白名单: 已关闭（依赖飞书应用后台权限隔离）`,
     );
 
+    const ts = () => new Date().toLocaleString('sv-SE');
     await this.feishu.startWebSocket((event) => this.handleRawEvent(event), {
       onCardAction: (event) => this.handleCardAction(event),
-      onReady: () => console.log('[gateway] 飞书 WebSocket 长连接已建立，等待消息…'),
-      onReconnecting: () => console.log('[gateway] 飞书 WebSocket 正在重连…'),
-      onReconnected: () => console.log('[gateway] 飞书 WebSocket 已恢复连接'),
-      onError: (err) => console.error('[gateway] 飞书 WebSocket 错误:', err.message),
+      onReady: () => console.log(`[gateway] [${ts()}] 飞书 WebSocket 长连接已建立，等待消息…`),
+      onReconnecting: () => console.log(`[gateway] [${ts()}] 飞书 WebSocket 正在重连…`),
+      onReconnected: () => console.log(`[gateway] [${ts()}] 飞书 WebSocket 已恢复连接`),
+      onWakeDetected: (sleepMs) =>
+        console.log(
+          `[gateway] [${ts()}] 检测到系统休眠唤醒（离线约 ${Math.round(sleepMs / 1000)}s），即将重建飞书 WebSocket 长连接…`,
+        ),
+      onRecoveryScheduled: ({ reason, delayMs, attempt }) => {
+        if (reason === 'terminal_error') {
+          console.warn(
+            `[gateway] [${ts()}] 飞书 WebSocket 进入终态异常，将在 ${Math.round(delayMs / 1000)}s 后第 ${attempt} 次自动重建连接…`,
+          );
+        }
+      },
+      onError: (err) => console.error(`[gateway] [${ts()}] 飞书 WebSocket 错误:`, err.message),
     });
   }
 
