@@ -15,13 +15,16 @@
 不需要发布到远程 npm 源。开发仓的改动、编译、单测或误触发临时启动，**不会影响正在后台运行的线上网关**：
 
 1. **目录完全隔离**：
-   - **开发仓**：`/home/malishen/github.com/agy-feishu-gateway`（源码修改、`tsc` 编译、测试）。
+   - **开发仓**：`~/github.com/agy-feishu-gateway`（源码修改、`tsc` 编译、测试）。
    - **线上运行目录**：`~/.local/share/agy-feishu-gateway/`（可通过 `AGY_GATEWAY_HOME` 覆盖）：
      - `releases/<releaseId>/`：不可变发布快照（含 `dist/`、`release-meta.json` 与独立 `prod` 依赖 `node_modules/`）。
      - `current`：原子切换的当前生效版本软链。
      - `.env`（首次发版从开发仓复制，后续发版不覆盖）与 `data/`（`sessions.json` 跨版本保留不断聊；入站附件按会话隔离在 `data/inbound/<conversationKey>/<message_id>/`）；新会话默认工作目录为 `~/.agy-feishu-gateway-workspace`。
-     - `locks/app-<FEISHU_APP_ID>.lock`：按飞书 AppID 互斥的单实例运行锁。
-   - **全局 CLI 与系统服务**：`~/.local/bin/agy-feishu-gateway` 与 `~/.config/systemd/user/agy-feishu-gateway.service`（已启用 linger，登出终端依然常驻）。
+     - `logs/gateway.log`（macOS LaunchAgent 运行日志）与 `locks/app-<FEISHU_APP_ID>.lock`（按飞书 AppID 互斥的单实例运行锁）。
+   - **全局 CLI 与系统服务**（自动按平台适配）：
+     - 全局 CLI：`~/.local/bin/agy-feishu-gateway`
+     - **macOS**：`~/Library/LaunchAgents/com.agy.feishu-gateway.plist`（通过 `launchctl` 托管，登录自启、崩溃自动拉起）
+     - **Linux**：`~/.config/systemd/user/agy-feishu-gateway.service`（通过 `systemctl --user` 托管）
 
 2. **单实例防抢占锁**：
    - 当托管服务已经在跑某个 `FEISHU_APP_ID` 时，开发仓执行 `pnpm typecheck`、`pnpm build`、`pnpm test`、`pnpm check` 完全安全、互不影响。
@@ -30,13 +33,13 @@
 3. **常用发版与运维命令**：
 
 ```bash
-cd /home/malishen/github.com/agy-feishu-gateway
+cd ~/github.com/agy-feishu-gateway
 
 # 迭代验证（不影响运行中的后台服务）
 pnpm typecheck && pnpm build && pnpm test
 pnpm check
 
-# 一键本地发布：测试 -> 打不可变快照 -> 安装 prod 依赖 -> 切换前预检 -> 原子切换 current -> 重启 systemd 服务
+# 一键本地发布：测试 -> 打不可变快照 -> 安装 prod 依赖 -> 切换前预检 -> 原子切换 current -> 重启本机托管服务 (launchd / systemd)
 pnpm release
 
 # 发布管理与回滚

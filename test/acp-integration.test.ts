@@ -1,12 +1,19 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import { describe, it } from 'node:test';
 import { AgyAcpClient, type AcpAsyncTurnResult } from '../src/acp/client.js';
+import { defaultWorkspaceDir } from '../src/config.js';
+
+const REPO_CWD = path.resolve(import.meta.dirname, '..');
+const WORKSPACE_CWD = defaultWorkspaceDir();
+fs.mkdirSync(WORKSPACE_CWD, { recursive: true });
 
 describe('AgyAcpClient integration', () => {
   it('connects to local agy acp, creates a session, completes a prompt, and shuts down cleanly', async () => {
     const client = new AgyAcpClient({
       agyBin: process.env.AGY_BIN?.trim() || 'agy',
-      defaultCwd: '/home/malishen/github.com/coolbot',
+      defaultCwd: REPO_CWD,
     });
 
     try {
@@ -15,7 +22,7 @@ describe('AgyAcpClient integration', () => {
       assert.ok(init.agentInfo?.name);
 
       const session = await client.ensureSession({
-        cwd: '/home/malishen/github.com/coolbot',
+        cwd: REPO_CWD,
       });
       assert.ok(session.sessionId);
       assert.ok(session.availableModels.length > 0);
@@ -47,7 +54,7 @@ describe('AgyAcpClient integration', () => {
 
         // Loading an existing Orchestrator session with a stale thoughtLevel must not fail
         const reloadedOrch = await client.ensureSession({
-          cwd: '/home/malishen/github.com/coolbot',
+          cwd: REPO_CWD,
           sessionId: session.sessionId,
           modelId: 'gemini-pro-orchestrator-neon',
           thoughtLevel: 'high',
@@ -79,7 +86,7 @@ describe('AgyAcpClient integration', () => {
 
       // Persisted retired/unknown modelId must fall back gracefully during ensureSession
       const retiredFallback = await client.ensureSession({
-        cwd: '/home/malishen/github.com/coolbot',
+        cwd: REPO_CWD,
         sessionId: session.sessionId,
         modelId: 'retired-legacy-model-v0',
         thoughtLevel: 'high',
@@ -113,12 +120,12 @@ describe('AgyAcpClient integration', () => {
       // Reconnecting from a brand-new ACP client via session/resume must not leak historical replies into the next prompt
       const secondClient = new AgyAcpClient({
         agyBin: process.env.AGY_BIN?.trim() || 'agy',
-        defaultCwd: '/home/malishen/github.com/coolbot',
+        defaultCwd: REPO_CWD,
       });
       try {
         await secondClient.initialize();
         const resumed = await secondClient.ensureSession({
-          cwd: '/home/malishen/github.com/coolbot',
+          cwd: REPO_CWD,
           sessionId: session.sessionId,
           modelId: 'gemini-4-neon',
           thoughtLevel: 'low',
@@ -154,7 +161,7 @@ describe('AgyAcpClient integration', () => {
 
     const client = new AgyAcpClient({
       agyBin: process.env.AGY_BIN?.trim() || 'agy',
-      defaultCwd: '/home/malishen/.agy-feishu-gateway-workspace',
+      defaultCwd: WORKSPACE_CWD,
       asyncSettleAfterUsageMs: 500,
       asyncSettleFallbackMs: 2500,
       onAsyncTurn: (res) => {
@@ -166,7 +173,7 @@ describe('AgyAcpClient integration', () => {
     try {
       await client.initialize();
       const session = await client.ensureSession({
-        cwd: '/home/malishen/.agy-feishu-gateway-workspace',
+        cwd: WORKSPACE_CWD,
         modelId: 'gemini-4-neon',
         thoughtLevel: 'low',
       });
@@ -202,13 +209,13 @@ describe('AgyAcpClient integration', () => {
   it('steers an in-flight prompt turn mid-execution via AgyAcpClient.steer()', async () => {
     const client = new AgyAcpClient({
       agyBin: process.env.AGY_BIN?.trim() || 'agy',
-      defaultCwd: '/home/malishen/.agy-feishu-gateway-workspace',
+      defaultCwd: WORKSPACE_CWD,
     });
 
     try {
       await client.initialize();
       const session = await client.ensureSession({
-        cwd: '/home/malishen/.agy-feishu-gateway-workspace',
+        cwd: WORKSPACE_CWD,
         modelId: 'gemini-4-neon',
         thoughtLevel: 'low',
       });
