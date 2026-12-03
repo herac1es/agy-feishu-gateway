@@ -2,7 +2,7 @@
 
 轻量级 TypeScript 网关：通过**飞书 WebSocket 长连接**（无需公网 IP 或内网穿透）直连本机 **`agy acp --stdio`**。
 
-- **完整本地 Agent 能力**：走官方 `@agentclientprotocol/sdk` ACP 协议驱动本机 `agy`，完整保留项目 `AGENTS.md`、Skills、MCP 与本地命令/文件能力。
+- **完整本地 Agent 能力**：走官方 `@agentclientprotocol/sdk`（`v2.12+`）ACP 协议驱动本机 `agy`，完整保留项目 `AGENTS.md`、Skills、MCP 与本地命令/文件能力；适配最新 ACP 协议特性（`elicitation` 飞书卡片交互问答、`plan_update` 计划进度、`subagent_update` 子代理追踪、`compaction_update` / `notice`、`additionalDirectories` 多目录工作区、`session/list` + `session/resume` 历史会话恢复、`PromptResponse.usage` Token 统计）。
 - **最大执行权限**：使用 `--dangerously-skip-permissions --include-default-customizations`（无沙箱），并在 ACP `requestPermission` 回调中自动放行。
 - **应用级权限隔离**：不在网关代码里重复写用户白名单；请直接在飞书开放平台把应用的「可用范围」限制为你本人。
 - **双向富媒体与文件通道**：支持飞书发送文本/富文本/图片/文件/视频/引用消息给 `agy`，也支持 `agy` 通过回复行指令 `[[feishu-file:/path/to/file]]` 或用户直接发 `/send <path>` 回传图片、视频与文件。
@@ -81,16 +81,20 @@ agy-feishu-gateway version
 - **群聊（1 群 = 1 会话）**：整个群聊绑定同一个 `agy` 会话（`group:<chatId>`）；群内发 `/status` 查看该群当前会话 ID，发 `/new` 立即关闭旧会话并创建新的 `agy` 会话。
 - **私聊（话题回复 + 1 话题 = 1 会话）**：所有私聊回复均以**飞书话题**形式回复，每个话题独立绑定一个 `agy` 会话（`p2p-thread:<chatId>:<rootId>`）；话题内的 `/status`、`/new`、`/model`、`/cwd`、`/stop` 均对该话题生效。
 
-以下 7 个网关控制指令直接由网关处理，其余斜杠指令（如 `/plan`、`/compact`、`/goal`）原样透传给 `agy`：
+以下 11 个网关控制指令直接由网关处理，其余斜杠指令（如 `/plan`、`/compact`、`/goal`、`/grill-me`）原样透传给 `agy`：
 
-- `/help`：显示指令帮助
-- `/status`：查看当前版本/发布 ID、PID、`sessionId`、工作目录、模型与思考强度
-- `/new`：关闭旧会话并立即创建新的 `agy` 会话（保留工作目录、模型与思考强度设置）
-- `/cwd <dir>`：切换当前会话工作目录（默认为 `~/.agy-feishu-gateway-workspace`）
+- `/help`：显示指令帮助（含已发现的 `agy` 透传指令）
+- `/status`：查看当前版本/发布 ID、PID、ACP 服务端版本、`sessionId`、标题、工作目录、附加目录、执行模式、模型与思考强度
+- `/new`：关闭旧会话并立即创建新的 `agy` 会话（保留工作目录、附加目录、模式、模型与思考强度设置）
+- `/cwd <dir>`：切换当前会话主工作目录（默认为 `~/.agy-feishu-gateway-workspace`）
+- `/dir [add <dir> | rm <dir> | clear]`：查看或管理会话附加工作区目录（ACP `additionalDirectories`）
+- `/mode [mode]`：查看或切换执行模式（如 `auto`、`plan`、`accept-edits`、`default`）
 - `/model [model] [thought]`：查看或切换模型及思考强度，支持：
   - `/model`（查看当前配置、可选模型与思考强度）
   - `/model medium`（仅切思考强度）
   - `/model claude-sonnet-5-5`（仅切模型）
   - `/model gemini-4-neon xhigh` 或 `/model gemini-4-neon:xhigh`（同时切换）
+- `/sessions [all]`：列出可恢复的本地 `agy` 历史会话（默认按当前工作目录过滤，加 `all` 查看全部）
+- `/resume <sessionId|序号>`：将当前对话绑定并恢复到指定历史会话（支持直接传 `/sessions` 返回的序号）
 - `/stop`：立即中止正在运行的当前回合（不排队）
 - `/send <path>`：让网关直接把本机文件/图片/视频发到当前飞书对话

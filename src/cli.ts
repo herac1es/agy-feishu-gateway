@@ -50,11 +50,15 @@ async function runCheck(): Promise<void> {
   });
   try {
     const init = await acp.initialize();
+    const caps = acp.getAgentCapabilitiesSummary();
     console.log(
       `ACP 服务端   : ${init.agentInfo?.name ?? 'Antigravity'} v${init.agentInfo?.version ?? '?'} (protocol v${init.protocolVersion})`,
     );
     console.log(
-      `Session 能力 : loadSession=${Boolean(init.agentCapabilities?.loadSession)}, imagePrompt=${Boolean(init.agentCapabilities?.promptCapabilities?.image)}`,
+      `Session 能力 : load=${caps.loadSession}, resume=${caps.resumeSession}, list=${caps.listSessions}, close=${caps.closeSession}, delete=${caps.deleteSession}, additionalDirs=${caps.additionalDirectories}`,
+    );
+    console.log(
+      `Prompt 能力  : image=${caps.imagePrompt}, embeddedContext=${caps.embeddedContext}, systemPrompt=${caps.standardSystemPrompt ? 'standard' : caps.antigravitySystemPromptAppend ? 'antigravity-meta' : 'none'}`,
     );
   } finally {
     await acp.shutdown();

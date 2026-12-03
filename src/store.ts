@@ -5,8 +5,11 @@ export interface ConversationSessionRecord {
   conversationKey: string;
   sessionId?: string;
   cwd: string;
+  additionalDirectories?: string[];
   modelId?: string;
   thoughtLevel?: string;
+  modeId?: string;
+  sessionTitle?: string;
   updatedAt: string;
 }
 
@@ -41,13 +44,26 @@ export class SessionStore {
       if (!value || typeof value !== 'object') continue;
       const item = value as Partial<ConversationSessionRecord>;
       if (typeof item.cwd === 'string' && item.cwd) {
+        const additionalDirectories = Array.isArray(item.additionalDirectories)
+          ? item.additionalDirectories
+              .filter((d): d is string => typeof d === 'string' && d.trim().length > 0)
+              .map((d) => d.trim())
+          : undefined;
         this.records.set(key, {
           conversationKey: key,
           sessionId: typeof item.sessionId === 'string' && item.sessionId ? item.sessionId : undefined,
           cwd: item.cwd,
+          ...(additionalDirectories && additionalDirectories.length > 0
+            ? { additionalDirectories }
+            : {}),
           modelId: typeof item.modelId === 'string' && item.modelId ? item.modelId : undefined,
           thoughtLevel:
             typeof item.thoughtLevel === 'string' && item.thoughtLevel ? item.thoughtLevel : undefined,
+          modeId: typeof item.modeId === 'string' && item.modeId ? item.modeId : undefined,
+          sessionTitle:
+            typeof item.sessionTitle === 'string' && item.sessionTitle
+              ? item.sessionTitle
+              : undefined,
           updatedAt:
             typeof item.updatedAt === 'string' ? item.updatedAt : new Date().toISOString(),
         });

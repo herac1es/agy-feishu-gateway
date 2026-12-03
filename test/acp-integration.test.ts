@@ -116,6 +116,23 @@ describe('AgyAcpClient integration', () => {
       assert.equal(turn.stopReason, 'end_turn');
       assert.ok(turn.text.includes('PONG'), `Expected PONG in "${turn.text}"`);
       assert.equal(streamed, turn.text);
+      assert.ok(
+        typeof turn.usage.totalTokens === 'number' && turn.usage.totalTokens > 0,
+        `Expected PromptResponse.usage.totalTokens > 0 via SDK unstable entrypoint, got ${JSON.stringify(turn.usage)}`,
+      );
+
+      // Verify ACP 1.5.22 session capabilities: listSessions and setMode
+      const caps = client.getAgentCapabilitiesSummary();
+      assert.equal(caps.listSessions, true);
+      assert.equal(caps.additionalDirectories, true);
+
+      const listed = await client.listSessions({ cwd: REPO_CWD });
+      assert.ok(Array.isArray(listed.sessions));
+
+      const planMode = await client.setMode(session.sessionId, 'plan');
+      assert.equal(planMode, 'plan');
+      const autoMode = await client.setMode(session.sessionId, 'auto');
+      assert.equal(autoMode, 'auto');
 
       // Reconnecting from a brand-new ACP client via session/resume must not leak historical replies into the next prompt
       const secondClient = new AgyAcpClient({
@@ -241,6 +258,48 @@ describe('AgyAcpClient integration', () => {
       assert.equal(result.stopReason, 'end_turn');
       assert.match(result.text, /STEER_HANDOFF_OK/);
       assert.doesNotMatch(result.text, /STEP2_BAD/);
+
+      await client.closeSession(session.sessionId);
+    } finally {
+      await client.shutdown();
+    }
+  });
+
+  it('handles live elicitation/create requests from agy acp ask_question tool', async () => {
+    const receivedRequests: Array<{ mode: string; message: string }> = [];
+    const client = new AgyAcpClient({
+      agyBin: process.env.AGY_BIN?.trim() || 'agy',
+      defaultCwd: WORKSPACE_CWD,
+      onElicitation: async ({ request }) => {
+        receivedRequests.push({ mode: request.mode, message: request.message });
+        return {
+          action: 'accept',
+          content: { q1: '2' },
+        };
+      },
+    });
+
+    try {
+      await client.initialize();
+      const session = await client.ensureSession({
+        cwd: WORKSPACE_CWD,
+        additionalDirectories: [REPO_CWD],
+        modelId: 'gemini-4-neon',
+        thoughtLevel: 'low',
+      });
+      assert.deepEqual(session.additionalDirectories, [REPO_CWD]);
+
+      const turn = await client.prompt(session.sessionId, [
+        {
+          type: 'text',
+          text: 'Call ask_question with one single-select question: "Pick a color" with options ["RED", "BLUE"]. After receiving the user answer, reply ONLY with "ANSWERED_<chosen option>".',
+        },
+      ]);
+
+      assert.equal(turn.stopReason, 'end_turn');
+      assert.ok(receivedRequests.length >= 1, 'Expected at least one elicitation/create request');
+      assert.equal(receivedRequests[0].mode, 'form');
+      assert.match(turn.text, /ANSWERED_BLUE/i);
 
       await client.closeSession(session.sessionId);
     } finally {

@@ -101,6 +101,7 @@ export interface FeishuCardActionTriggerEvent {
     name?: string;
     option?: string;
     timezone?: string;
+    form_value?: Record<string, unknown>;
   };
   host?: string;
   context?: {

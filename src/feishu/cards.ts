@@ -1,4 +1,11 @@
-import type { AcpToolEvent, AcpUsageSummary } from '../acp/client.js';
+import * as acp from '@agentclientprotocol/sdk/unstable';
+import type {
+  AcpNoticeEvent,
+  AcpPlanState,
+  AcpSubagentState,
+  AcpToolEvent,
+  AcpUsageSummary,
+} from '../acp/client.js';
 
 export const CARD_ELEMENT_IDS = {
   cotPanel: 'cot_panel',
@@ -18,6 +25,8 @@ export interface FeishuCardBuildRunningParams {
   thoughtElapsedMs?: number;
   toolLines: string[];
   toolCount?: number;
+  planLines?: string[];
+  subagentLines?: string[];
   partialText: string;
   cwd: string;
   modelId?: string;
@@ -37,6 +46,7 @@ export interface FeishuCardBuildFinalParams {
   thoughtLevel?: string;
   usage?: AcpUsageSummary;
   toolEvents?: AcpToolEvent[];
+  notices?: AcpNoticeEvent[];
   attachmentNotes?: string[];
   errorText?: string;
   partLabel?: string;
@@ -147,6 +157,16 @@ export function formatDuration(ms: number): string {
   return `${min}m${rem}s`;
 }
 
+function formatCompactCount(n: number): string {
+  if (n >= 1_000_000) {
+    return `${(n / 1_000_000).toFixed(1)}M`;
+  }
+  if (n >= 1_000) {
+    return `${(n / 1_000).toFixed(1)}K`;
+  }
+  return String(n);
+}
+
 function formatUsageLine(usage?: AcpUsageSummary): string | null {
   if (!usage) return null;
   const parts: string[] = [];
@@ -159,10 +179,27 @@ function formatUsageLine(usage?: AcpUsageSummary): string | null {
   if (typeof usage.thoughtTokens === 'number' && usage.thoughtTokens > 0) {
     parts.push(`thought ${usage.thoughtTokens}`);
   }
+  if (typeof usage.cachedReadTokens === 'number' && usage.cachedReadTokens > 0) {
+    parts.push(`cache ${usage.cachedReadTokens}`);
+  }
   if (typeof usage.totalTokens === 'number') {
     parts.push(`total ${usage.totalTokens}`);
   }
-  return parts.length > 0 ? `Tokens: ${parts.join(' / ')}` : null;
+  const segments: string[] = [];
+  if (parts.length > 0) {
+    segments.push(`Tokens: ${parts.join(' / ')}`);
+  }
+  if (
+    typeof usage.contextUsed === 'number' &&
+    typeof usage.contextSize === 'number' &&
+    usage.contextSize > 0
+  ) {
+    const pct = Math.min(100, Math.round((usage.contextUsed / usage.contextSize) * 100));
+    segments.push(
+      `上下文: ${formatCompactCount(usage.contextUsed)}/${formatCompactCount(usage.contextSize)} (${pct}%)`,
+    );
+  }
+  return segments.length > 0 ? segments.join(' | ') : null;
 }
 
 function toolIcon(status: string): string {
@@ -176,6 +213,52 @@ export function formatToolLines(events: AcpToolEvent[], limit = 6): string[] {
   if (events.length === 0) return [];
   const slice = limit > 0 ? events.slice(-limit) : events;
   return slice.map((ev) => `${toolIcon(ev.status)} ${ev.label}`);
+}
+
+export function formatPlanLines(plans?: readonly AcpPlanState[], limit = 8): string[] {
+  if (!plans || plans.length === 0) return [];
+  const lines: string[] = [];
+  for (const plan of plans) {
+    if (plan.kind === 'items' && plan.entries) {
+      for (const entry of plan.entries) {
+        const icon =
+          entry.status === 'completed' || entry.status === 'done'
+            ? '✅'
+            : entry.status === 'in_progress'
+              ? '🔄'
+              : '⬜';
+        lines.push(`${icon} ${entry.content}`);
+      }
+    } else if (plan.kind === 'markdown' && plan.markdown?.trim()) {
+      const firstLine = plan.markdown
+        .trim()
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .find(Boolean);
+      if (firstLine) {
+        lines.push(`📋 ${firstLine.slice(0, 80)}`);
+      }
+    }
+  }
+  return limit > 0 ? lines.slice(0, limit) : lines;
+}
+
+export function formatSubagentLines(subagents?: readonly AcpSubagentState[], limit = 6): string[] {
+  if (!subagents || subagents.length === 0) return [];
+  const slice = limit > 0 ? subagents.slice(-limit) : subagents;
+  return slice.map((sub) => {
+    const name = sub.title?.trim() || sub.description?.trim() || sub.sessionId.slice(0, 8);
+    if (sub.state === 'running') return `🤖 ${name}（运行中）`;
+    if (sub.state === 'requires_action') return `⏳ ${name}（等待确认）`;
+    if (sub.state === 'idle') {
+      if (sub.stopReason === 'error') {
+        return `❌ ${name}（失败${sub.errorMessage ? `: ${sub.errorMessage.slice(0, 40)}` : ''}）`;
+      }
+      if (sub.stopReason === 'cancelled') return `⏹️ ${name}（已取消）`;
+      return `✅ ${name}（已完成）`;
+    }
+    return `🤖 ${name}`;
+  });
 }
 
 export function formatCotHeaderTitle(params: {
@@ -231,16 +314,29 @@ export function buildCotPanelHeader(titleContent: string): Record<string, unknow
 export function formatCotBody(params: {
   thoughtText?: string;
   toolLines?: string[];
+  planLines?: string[];
+  subagentLines?: string[];
   statusText?: string;
   maxBytes: number;
   truncateMode: 'tail' | 'head';
 }): string {
   const sections: string[] = [];
+  const plans = params.planLines ?? [];
+  const subagents = params.subagentLines ?? [];
   const tools = params.toolLines ?? [];
+
+  const planSection =
+    plans.length > 0 ? `**执行计划**\n${plans.map((line) => `- ${line}`).join('\n')}` : '';
+  const subagentSection =
+    subagents.length > 0 ? `**子代理**\n${subagents.map((line) => `- ${line}`).join('\n')}` : '';
   const toolSection =
     tools.length > 0 ? `**工具调用**\n${tools.map((line) => `- ${line}`).join('\n')}` : '';
-  const toolBytes = toolSection ? Buffer.byteLength(toolSection, 'utf8') + 16 : 0;
-  const thoughtBudget = Math.max(240, params.maxBytes - toolBytes);
+
+  const extraBytes =
+    (planSection ? Buffer.byteLength(planSection, 'utf8') + 16 : 0) +
+    (subagentSection ? Buffer.byteLength(subagentSection, 'utf8') + 16 : 0) +
+    (toolSection ? Buffer.byteLength(toolSection, 'utf8') + 16 : 0);
+  const thoughtBudget = Math.max(240, params.maxBytes - extraBytes);
 
   const rawThought = params.thoughtText?.trim() ?? '';
   if (rawThought) {
@@ -251,6 +347,12 @@ export function formatCotBody(params: {
     sections.push(truncated);
   }
 
+  if (planSection) {
+    sections.push(planSection);
+  }
+  if (subagentSection) {
+    sections.push(subagentSection);
+  }
   if (toolSection) {
     sections.push(toolSection);
   }
@@ -329,6 +431,8 @@ export function buildRunningCard(params: FeishuCardBuildRunningParams): Record<s
   const cotBody = formatCotBody({
     thoughtText: params.thoughtText,
     toolLines: params.toolLines,
+    planLines: params.planLines,
+    subagentLines: params.subagentLines,
     statusText: params.statusText,
     maxBytes: RUNNING_COT_MAX_BYTES,
     truncateMode: 'tail',
@@ -456,6 +560,17 @@ function assembleFinalCard(
 
   if (params.attachmentNotes && params.attachmentNotes.length > 0) {
     sections.push(`**附件投递**\n${params.attachmentNotes.map((n) => `- ${n}`).join('\n')}`);
+  }
+
+  const importantNotices = (params.notices ?? []).filter(
+    (n) => n.severity === 'warning' || n.severity === 'error',
+  );
+  if (importantNotices.length > 0) {
+    const noticeLines = importantNotices.map((n) => {
+      const icon = n.severity === 'error' ? '❗' : '⚠️';
+      return `- ${icon} **${n.title}**${n.description ? `：${n.description}` : ''}`;
+    });
+    sections.push(`**提示信息**\n${noticeLines.join('\n')}`);
   }
 
   elements.push({
@@ -755,6 +870,742 @@ export function buildTurnModeResolvedCard(
           text_size: 'notation',
         },
       ],
+    },
+  };
+}
+
+export const ACP_ELICITATION_ACTION = 'acp_elicitation' as const;
+
+export type ElicitationCallbackMode = 'quick_select' | 'form_submit' | 'accept_url' | 'decline';
+
+export interface ParsedElicitationChoice {
+  value: string;
+  label: string;
+}
+
+export interface ParsedElicitationField {
+  name: string;
+  formName: string;
+  title: string;
+  description?: string;
+  required: boolean;
+  kind: 'select' | 'multi_select' | 'boolean' | 'number' | 'integer' | 'text';
+  options?: ParsedElicitationChoice[];
+  defaultValue?: string | number | boolean | string[];
+}
+
+function toSafeFeishuFormFieldName(key: string, idx: number, used: Set<string>): string {
+  const candidate = /^[A-Za-z_][A-Za-z0-9_]*$/.test(key) ? key : `field_${idx + 1}`;
+  if (!used.has(candidate)) {
+    used.add(candidate);
+    return candidate;
+  }
+  const fallback = `field_${idx + 1}_${used.size}`;
+  used.add(fallback);
+  return fallback;
+}
+
+export function extractElicitationFields(schema: acp.ElicitationSchema): ParsedElicitationField[] {
+  const properties = schema.properties ?? {};
+  const requiredSet = new Set(Array.isArray(schema.required) ? schema.required : []);
+  const usedNames = new Set<string>();
+  const fields: ParsedElicitationField[] = [];
+
+  const entries = Object.entries(properties);
+  for (let i = 0; i < entries.length; i += 1) {
+    const [key, prop] = entries[i];
+    const formName = toSafeFeishuFormFieldName(key, i, usedNames);
+    const required = requiredSet.has(key);
+
+    if (acp.ElicitationPropertySchema.isString(prop)) {
+      const title = prop.title?.trim() || key;
+      const description = prop.description?.trim() || undefined;
+      let options: ParsedElicitationChoice[] | undefined;
+      if (Array.isArray(prop.oneOf) && prop.oneOf.length > 0) {
+        options = prop.oneOf.map((o) => ({
+          value: o.const,
+          label: o.title?.trim() || o.const,
+        }));
+      } else if (Array.isArray(prop.enum) && prop.enum.length > 0) {
+        options = prop.enum.map((v) => ({ value: v, label: v }));
+      }
+      fields.push({
+        name: key,
+        formName,
+        title,
+        description,
+        required,
+        kind: options ? 'select' : 'text',
+        options,
+        defaultValue: typeof prop.default === 'string' ? prop.default : undefined,
+      });
+      continue;
+    }
+
+    if (acp.ElicitationPropertySchema.isArray(prop)) {
+      const title = prop.title?.trim() || key;
+      const description = prop.description?.trim() || undefined;
+      let options: ParsedElicitationChoice[] | undefined;
+      if (acp.MultiSelectItems.isTitled(prop.items)) {
+        options = prop.items.anyOf.map((o) => ({
+          value: o.const,
+          label: o.title?.trim() || o.const,
+        }));
+      } else if (acp.MultiSelectItems.isString(prop.items)) {
+        options = prop.items.enum.map((v) => ({ value: v, label: v }));
+      }
+      fields.push({
+        name: key,
+        formName,
+        title,
+        description,
+        required,
+        kind: options && options.length > 0 ? 'multi_select' : 'text',
+        options,
+        defaultValue: Array.isArray(prop.default) ? prop.default : undefined,
+      });
+      continue;
+    }
+
+    if (acp.ElicitationPropertySchema.isBoolean(prop)) {
+      fields.push({
+        name: key,
+        formName,
+        title: prop.title?.trim() || key,
+        description: prop.description?.trim() || undefined,
+        required,
+        kind: 'boolean',
+        options: [
+          { value: 'true', label: '是 (true)' },
+          { value: 'false', label: '否 (false)' },
+        ],
+        defaultValue: typeof prop.default === 'boolean' ? prop.default : undefined,
+      });
+      continue;
+    }
+
+    if (acp.ElicitationPropertySchema.isInteger(prop)) {
+      fields.push({
+        name: key,
+        formName,
+        title: prop.title?.trim() || key,
+        description: prop.description?.trim() || undefined,
+        required,
+        kind: 'integer',
+        defaultValue: typeof prop.default === 'number' ? prop.default : undefined,
+      });
+      continue;
+    }
+
+    if (acp.ElicitationPropertySchema.isNumber(prop)) {
+      fields.push({
+        name: key,
+        formName,
+        title: prop.title?.trim() || key,
+        description: prop.description?.trim() || undefined,
+        required,
+        kind: 'number',
+        defaultValue: typeof prop.default === 'number' ? prop.default : undefined,
+      });
+      continue;
+    }
+
+    const fallbackObj = prop as { title?: unknown; description?: unknown };
+    fields.push({
+      name: key,
+      formName,
+      title: typeof fallbackObj.title === 'string' && fallbackObj.title.trim() ? fallbackObj.title.trim() : key,
+      description:
+        typeof fallbackObj.description === 'string' && fallbackObj.description.trim()
+          ? fallbackObj.description.trim()
+          : undefined,
+      required,
+      kind: 'text',
+    });
+  }
+
+  return fields;
+}
+
+export function coerceElicitationFormValues(
+  schema: acp.ElicitationSchema,
+  rawFormValues: Record<string, unknown>,
+): {
+  content: Record<string, acp.ElicitationContentValue>;
+  summaryLines: string[];
+  missingRequired: string[];
+} {
+  const fields = extractElicitationFields(schema);
+  const content: Record<string, acp.ElicitationContentValue> = {};
+  const summaryLines: string[] = [];
+  const missingRequired: string[] = [];
+
+  for (const field of fields) {
+    const raw = rawFormValues[field.formName] ?? rawFormValues[field.name];
+    if (raw === undefined || raw === null) {
+      if (field.required) {
+        missingRequired.push(field.title);
+      }
+      continue;
+    }
+
+    if (field.kind === 'multi_select') {
+      const arr = Array.isArray(raw)
+        ? raw.map((v) => String(v).trim()).filter(Boolean)
+        : typeof raw === 'string' && raw.trim()
+          ? [raw.trim()]
+          : [];
+      if (arr.length === 0) {
+        if (field.required) {
+          missingRequired.push(field.title);
+        }
+        continue;
+      }
+      content[field.name] = arr;
+      const labels = arr.map(
+        (v) => field.options?.find((o) => o.value === v)?.label ?? v,
+      );
+      summaryLines.push(`- **${field.title}**：${labels.join('、')}`);
+      continue;
+    }
+
+    if (field.kind === 'boolean') {
+      if (typeof raw === 'boolean') {
+        content[field.name] = raw;
+        summaryLines.push(`- **${field.title}**：${raw ? '是' : '否'}`);
+      } else {
+        const s = String(raw).trim().toLowerCase();
+        if (s === 'true' || s === '1' || s === 'yes') {
+          content[field.name] = true;
+          summaryLines.push(`- **${field.title}**：是`);
+        } else if (s === 'false' || s === '0' || s === 'no') {
+          content[field.name] = false;
+          summaryLines.push(`- **${field.title}**：否`);
+        } else if (field.required) {
+          missingRequired.push(field.title);
+        }
+      }
+      continue;
+    }
+
+    if (field.kind === 'number' || field.kind === 'integer') {
+      const trimmed = String(raw).trim();
+      if (!trimmed) {
+        if (field.required) {
+          missingRequired.push(field.title);
+        }
+        continue;
+      }
+      const num = Number(trimmed);
+      if (Number.isFinite(num)) {
+        const normalized = field.kind === 'integer' ? Math.trunc(num) : num;
+        content[field.name] = normalized;
+        summaryLines.push(`- **${field.title}**：${normalized}`);
+      } else if (field.required) {
+        missingRequired.push(field.title);
+      }
+      continue;
+    }
+
+    const textVal = String(raw).trim();
+    if (!textVal) {
+      if (field.required) {
+        missingRequired.push(field.title);
+      }
+      continue;
+    }
+    content[field.name] = textVal;
+    const label =
+      field.kind === 'select'
+        ? (field.options?.find((o) => o.value === textVal)?.label ?? textVal)
+        : textVal;
+    summaryLines.push(`- **${field.title}**：${label}`);
+  }
+
+  return { content, summaryLines, missingRequired };
+}
+
+function buildFieldFormElements(field: ParsedElicitationField): Record<string, unknown>[] {
+  const labelLines = [`**${field.title}**${field.required ? ' *' : ''}`];
+  if (field.description) {
+    labelLines.push(`<font color='grey'>${field.description}</font>`);
+  }
+  const elements: Record<string, unknown>[] = [
+    {
+      tag: 'markdown',
+      content: labelLines.join('\n'),
+    },
+  ];
+
+  if ((field.kind === 'select' || field.kind === 'boolean') && field.options && field.options.length > 0) {
+    const selectEl: Record<string, unknown> = {
+      tag: 'select_static',
+      name: field.formName,
+      required: field.required,
+      width: 'fill',
+      placeholder: {
+        tag: 'plain_text',
+        content: `请选择${field.title.slice(0, 20)}`,
+      },
+      options: field.options.map((o) => ({
+        text: { tag: 'plain_text', content: o.label.slice(0, 80) },
+        value: o.value,
+      })),
+    };
+    if (typeof field.defaultValue === 'string') {
+      selectEl.initial_option = field.defaultValue;
+    } else if (typeof field.defaultValue === 'boolean') {
+      selectEl.initial_option = String(field.defaultValue);
+    }
+    elements.push(selectEl);
+    return elements;
+  }
+
+  if (field.kind === 'multi_select' && field.options && field.options.length > 0) {
+    const multiEl: Record<string, unknown> = {
+      tag: 'multi_select_static',
+      name: field.formName,
+      required: field.required,
+      width: 'fill',
+      placeholder: {
+        tag: 'plain_text',
+        content: `可多选：${field.title.slice(0, 20)}`,
+      },
+      options: field.options.map((o) => ({
+        text: { tag: 'plain_text', content: o.label.slice(0, 80) },
+        value: o.value,
+      })),
+    };
+    if (Array.isArray(field.defaultValue) && field.defaultValue.length > 0) {
+      multiEl.selected_values = field.defaultValue;
+    }
+    elements.push(multiEl);
+    return elements;
+  }
+
+  const inputEl: Record<string, unknown> = {
+    tag: 'input',
+    name: field.formName,
+    required: field.required,
+    width: 'fill',
+    placeholder: {
+      tag: 'plain_text',
+      content:
+        field.kind === 'integer' || field.kind === 'number'
+          ? '请输入数字'
+          : field.description?.slice(0, 40) || `请输入${field.title.slice(0, 20)}`,
+    },
+  };
+  if (typeof field.defaultValue === 'string' || typeof field.defaultValue === 'number') {
+    inputEl.default_value = String(field.defaultValue);
+  }
+  elements.push(inputEl);
+  return elements;
+}
+
+export function buildElicitationCard(params: {
+  requestId: string;
+  request: acp.CreateElicitationRequest;
+}): Record<string, unknown> {
+  const { requestId, request } = params;
+  const message = request.message?.trim() || 'Antigravity 需要你的确认或输入。';
+  const elements: Record<string, unknown>[] = [];
+
+  if (acp.CreateElicitationRequest.isForm(request)) {
+    const fields = extractElicitationFields(request.requestedSchema);
+    const selectFields = fields.filter((f) => f.kind === 'select');
+    const optionalTextFields = fields.filter((f) => f.kind === 'text' && !f.required);
+    const isQuickSingleChoice =
+      selectFields.length === 1 &&
+      fields.length <= 2 &&
+      fields.length === selectFields.length + optionalTextFields.length &&
+      (selectFields[0].options?.length ?? 0) >= 1 &&
+      (selectFields[0].options?.length ?? 0) <= 6;
+
+    if (isQuickSingleChoice) {
+      const qField = selectFields[0];
+      const otherField = optionalTextFields[0];
+      const headerMd = [
+        message !== qField.title ? `**${message}**` : '',
+        `**${qField.title}**`,
+        qField.description ? `<font color='grey'>${qField.description}</font>` : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+      elements.push({ tag: 'markdown', content: headerMd });
+
+      elements.push({
+        tag: 'column_set',
+        flex_mode: 'flow',
+        horizontal_spacing: '8px',
+        columns: (qField.options ?? []).map((opt, idx) => ({
+          tag: 'column',
+          width: 'auto',
+          elements: [
+            {
+              tag: 'button',
+              type: idx === 0 ? 'primary' : 'default',
+              size: 'medium',
+              text: {
+                tag: 'plain_text',
+                content: opt.label.slice(0, 60),
+              },
+              behaviors: [
+                {
+                  type: 'callback',
+                  value: {
+                    kind: ACP_ELICITATION_ACTION,
+                    requestId,
+                    action: 'quick_select' satisfies ElicitationCallbackMode,
+                    fieldName: qField.name,
+                    optionValue: opt.value,
+                    optionLabel: opt.label,
+                  },
+                },
+              ],
+            },
+          ],
+        })),
+      });
+
+      if (otherField) {
+        elements.push({
+          tag: 'form',
+          element_id: 'elicitation_form',
+          name: 'elicitation_form',
+          direction: 'vertical',
+          vertical_spacing: '8px',
+          elements: [
+            {
+              tag: 'input',
+              name: otherField.formName,
+              required: true,
+              width: 'fill',
+              placeholder: {
+                tag: 'plain_text',
+                content: '或输入其他自定义回答…',
+              },
+            },
+            {
+              tag: 'button',
+              name: 'elicitation_submit',
+              type: 'default',
+              size: 'medium',
+              form_action_type: 'submit',
+              text: {
+                tag: 'plain_text',
+                content: '提交自定义回答',
+              },
+              behaviors: [
+                {
+                  type: 'callback',
+                  value: {
+                    kind: ACP_ELICITATION_ACTION,
+                    requestId,
+                    action: 'form_submit' satisfies ElicitationCallbackMode,
+                  },
+                },
+              ],
+            },
+          ],
+        });
+      }
+    } else if (fields.length > 0) {
+      elements.push({ tag: 'markdown', content: `**${message}**` });
+      const formElements: Record<string, unknown>[] = [];
+      for (const field of fields) {
+        formElements.push(...buildFieldFormElements(field));
+      }
+      formElements.push({
+        tag: 'button',
+        name: 'elicitation_submit',
+        type: 'primary',
+        size: 'medium',
+        form_action_type: 'submit',
+        text: {
+          tag: 'plain_text',
+          content: '提交回答',
+        },
+        behaviors: [
+          {
+            type: 'callback',
+            value: {
+              kind: ACP_ELICITATION_ACTION,
+              requestId,
+              action: 'form_submit' satisfies ElicitationCallbackMode,
+            },
+          },
+        ],
+      });
+      elements.push({
+        tag: 'form',
+        element_id: 'elicitation_form',
+        name: 'elicitation_form',
+        direction: 'vertical',
+        vertical_spacing: '8px',
+        elements: formElements,
+      });
+    } else {
+      elements.push({ tag: 'markdown', content: `**${message}**` });
+      elements.push({
+        tag: 'button',
+        type: 'primary',
+        size: 'medium',
+        text: { tag: 'plain_text', content: '确认' },
+        behaviors: [
+          {
+            type: 'callback',
+            value: {
+              kind: ACP_ELICITATION_ACTION,
+              requestId,
+              action: 'accept_url' satisfies ElicitationCallbackMode,
+            },
+          },
+        ],
+      });
+    }
+
+    elements.push({
+      tag: 'button',
+      type: 'danger_text',
+      size: 'small',
+      text: {
+        tag: 'plain_text',
+        content: '跳过 / 拒绝',
+      },
+      behaviors: [
+        {
+          type: 'callback',
+          value: {
+            kind: ACP_ELICITATION_ACTION,
+            requestId,
+            action: 'decline' satisfies ElicitationCallbackMode,
+          },
+        },
+      ],
+    });
+  } else if (acp.CreateElicitationRequest.isUrl(request)) {
+    elements.push({
+      tag: 'markdown',
+      content: `**${message}**\n链接：${request.url}`,
+    });
+    elements.push({
+      tag: 'column_set',
+      flex_mode: 'flow',
+      horizontal_spacing: '8px',
+      columns: [
+        {
+          tag: 'column',
+          width: 'auto',
+          elements: [
+            {
+              tag: 'button',
+              type: 'primary',
+              size: 'medium',
+              text: { tag: 'plain_text', content: '打开链接' },
+              behaviors: [
+                {
+                  type: 'open_url',
+                  default_url: request.url,
+                  pc_url: '',
+                  ios_url: '',
+                  android_url: '',
+                },
+              ],
+            },
+          ],
+        },
+        {
+          tag: 'column',
+          width: 'auto',
+          elements: [
+            {
+              tag: 'button',
+              type: 'default',
+              size: 'medium',
+              text: { tag: 'plain_text', content: '已完成' },
+              behaviors: [
+                {
+                  type: 'callback',
+                  value: {
+                    kind: ACP_ELICITATION_ACTION,
+                    requestId,
+                    action: 'accept_url' satisfies ElicitationCallbackMode,
+                  },
+                },
+              ],
+            },
+          ],
+        },
+        {
+          tag: 'column',
+          width: 'auto',
+          elements: [
+            {
+              tag: 'button',
+              type: 'danger_text',
+              size: 'medium',
+              text: { tag: 'plain_text', content: '拒绝' },
+              behaviors: [
+                {
+                  type: 'callback',
+                  value: {
+                    kind: ACP_ELICITATION_ACTION,
+                    requestId,
+                    action: 'decline' satisfies ElicitationCallbackMode,
+                  },
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+  } else {
+    elements.push({ tag: 'markdown', content: `**${message}**` });
+    elements.push({
+      tag: 'column_set',
+      flex_mode: 'flow',
+      horizontal_spacing: '8px',
+      columns: [
+        {
+          tag: 'column',
+          width: 'auto',
+          elements: [
+            {
+              tag: 'button',
+              type: 'primary',
+              size: 'medium',
+              text: { tag: 'plain_text', content: '确认' },
+              behaviors: [
+                {
+                  type: 'callback',
+                  value: {
+                    kind: ACP_ELICITATION_ACTION,
+                    requestId,
+                    action: 'accept_url' satisfies ElicitationCallbackMode,
+                  },
+                },
+              ],
+            },
+          ],
+        },
+        {
+          tag: 'column',
+          width: 'auto',
+          elements: [
+            {
+              tag: 'button',
+              type: 'danger_text',
+              size: 'medium',
+              text: { tag: 'plain_text', content: '拒绝' },
+              behaviors: [
+                {
+                  type: 'callback',
+                  value: {
+                    kind: ACP_ELICITATION_ACTION,
+                    requestId,
+                    action: 'decline' satisfies ElicitationCallbackMode,
+                  },
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+  }
+
+  elements.push(buildFooterMarkdown('Antigravity 正在等待你的回答以继续执行 · 发送 `/stop` 可中止任务'));
+
+  return {
+    schema: '2.0',
+    config: {
+      update_multi: true,
+      width_mode: 'fill',
+      summary: {
+        content: `Antigravity 提问：${message.slice(0, 50)}`,
+      },
+    },
+    header: {
+      template: 'wathet',
+      title: {
+        tag: 'plain_text',
+        content: 'Antigravity · 等待你的回答',
+      },
+    },
+    body: {
+      direction: 'vertical',
+      vertical_spacing: '8px',
+      elements,
+    },
+  };
+}
+
+export function buildElicitationResolvedCard(params: {
+  outcome: 'accepted' | 'declined' | 'cancelled' | 'completed';
+  message: string;
+  summaryLines?: string[];
+  detail?: string;
+}): Record<string, unknown> {
+  let template: 'green' | 'grey' | 'orange' = 'green';
+  let titleText = '✅ 已提交回答';
+  let defaultDetail = '已将你的回答回传给 Antigravity，正在继续执行。';
+
+  if (params.outcome === 'declined') {
+    template = 'grey';
+    titleText = '已跳过 / 拒绝提问';
+    defaultDetail = '已通知 Antigravity 跳过此次提问。';
+  } else if (params.outcome === 'cancelled') {
+    template = 'orange';
+    titleText = '已取消提问';
+    defaultDetail = '当前任务已中止或连接关闭，该提问已自动取消。';
+  } else if (params.outcome === 'completed') {
+    template = 'green';
+    titleText = '✅ 授权 / 确认已完成';
+    defaultDetail = '服务端已确认完成，Antigravity 正在继续执行。';
+  }
+
+  const elements: Record<string, unknown>[] = [
+    {
+      tag: 'markdown',
+      content: `**${params.message.trim() || 'Antigravity 提问'}**`,
+    },
+  ];
+
+  if (params.summaryLines && params.summaryLines.length > 0) {
+    elements.push({
+      tag: 'markdown',
+      content: params.summaryLines.join('\n'),
+    });
+  }
+
+  elements.push({
+    tag: 'markdown',
+    content: `<font color='grey'>${params.detail?.trim() || defaultDetail}</font>`,
+    text_size: 'notation',
+  });
+
+  return {
+    schema: '2.0',
+    config: {
+      update_multi: true,
+      width_mode: 'fill',
+      summary: {
+        content: titleText,
+      },
+    },
+    header: {
+      template,
+      title: {
+        tag: 'plain_text',
+        content: titleText,
+      },
+    },
+    body: {
+      direction: 'vertical',
+      vertical_spacing: '8px',
+      elements,
     },
   };
 }

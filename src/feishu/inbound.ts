@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type * as acp from '@agentclientprotocol/sdk';
+import type * as acp from '@agentclientprotocol/sdk/unstable';
 import type { FeishuGatewayClient, FeishuRawMessageReceiveEvent } from './client.js';
 
 export interface ParsedInboundTextAndRefs {

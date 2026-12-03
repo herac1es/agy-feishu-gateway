@@ -1,25 +1,47 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type * as acp from '@agentclientprotocol/sdk';
-import type { AcpAsyncTurnResult, AcpToolEvent, AcpUsageSummary, AgyAcpClient } from './acp/client.js';
-import { buildHelpText, parseGatewayCommand, parseModelCommandArgs, type GatewayCommand } from './commands.js';
+import * as acp from '@agentclientprotocol/sdk/unstable';
+import type {
+  AcpAsyncTurnResult,
+  AcpElicitationContext,
+  AcpNoticeEvent,
+  AcpPlanState,
+  AcpSubagentState,
+  AcpToolEvent,
+  AcpUsageSummary,
+  AgyAcpClient,
+} from './acp/client.js';
+import {
+  buildHelpText,
+  parseDirCommandArgs,
+  parseGatewayCommand,
+  parseModelCommandArgs,
+  type GatewayCommand,
+} from './commands.js';
 import { expandUserPath, type GatewayConfig } from './config.js';
 import { extractOutboundFileDirectives, splitLongMarkdown } from './directives.js';
 import {
+  ACP_ELICITATION_ACTION,
   buildCotPanelHeader,
+  buildElicitationCard,
+  buildElicitationResolvedCard,
   buildFinalCard,
   buildRunningCard,
   buildTurnModeChoiceCard,
   buildTurnModeResolvedCard,
   CARD_ELEMENT_IDS,
+  coerceElicitationFormValues,
   formatCotBody,
   formatCotHeaderTitle,
+  formatPlanLines,
+  formatSubagentLines,
   formatToolLines,
   INBOUND_MODE_CHOICE_ACTION,
   RUNNING_COT_MAX_BYTES,
   RUNNING_REPLY_MAX_BYTES,
   truncateUtf8Tail,
+  type ElicitationCallbackMode,
   type InboundModeChoice,
 } from './feishu/cards.js';
 import {
@@ -41,6 +63,24 @@ interface InFlightTurn {
   promptStarted: boolean;
   earlySteers: NormalizedInboundTurn[];
   onSteerNotice?: (preview: string) => void;
+  onElicitationNotice?: (message: string) => void;
+}
+
+interface PendingElicitation {
+  requestId: string;
+  conversationKey?: string;
+  sessionId?: string;
+  acpElicitationId?: string;
+  request: acp.CreateElicitationRequest;
+  target: FeishuSendTarget;
+  cardMessageId?: string;
+  resolve: (res: acp.CreateElicitationResponse) => void;
+  cleanup?: () => void;
+  resolved?: {
+    outcome: 'accepted' | 'declined' | 'cancelled' | 'completed';
+    summaryLines?: string[];
+    detail?: string;
+  };
 }
 
 interface PendingTurnChoice {
@@ -121,6 +161,8 @@ export class FeishuAcpGateway {
   private readonly queuedCounts = new Map<string, number>();
   private readonly inFlight = new Map<string, InFlightTurn>();
   private readonly pendingChoices = new Map<string, PendingTurnChoice>();
+  private readonly pendingElicitations = new Map<string, PendingElicitation>();
+  private readonly lastListedSessions = new Map<string, acp.SessionInfo[]>();
   private readonly sessionRoutes = new Map<string, SessionRoute>();
   private botOpenId: string | null = null;
   private nativeCotRetryAfter = 0;
@@ -135,6 +177,16 @@ export class FeishuAcpGateway {
   ) {
     this.store = new SessionStore(config.dataDir);
     this.acp.setAsyncTurnHandler?.((event) => this.handleAsyncTurn(event));
+    this.acp.setElicitationHandler?.((ctx) => this.handleAcpElicitation(ctx));
+    this.acp.setElicitationCompleteHandler?.((notification) =>
+      this.handleAcpElicitationComplete(notification),
+    );
+    this.acp.setSessionInfoHandler?.((sessionId, info) =>
+      this.handleSessionInfoUpdate(sessionId, info),
+    );
+    this.acp.setModeChangeHandler?.((sessionId, modeId) =>
+      this.handleModeChange(sessionId, modeId),
+    );
   }
 
   async start(): Promise<void> {
@@ -177,6 +229,7 @@ export class FeishuAcpGateway {
   }
 
   async shutdown(): Promise<void> {
+    this.cancelPendingElicitations();
     this.feishu.stopWebSocket();
     await this.acp.shutdown();
   }
@@ -330,10 +383,368 @@ export class FeishuAcpGateway {
     }
   }
 
+  private pruneResolvedElicitations(): void {
+    if (this.pendingElicitations.size <= MAX_PENDING_CHOICE_HISTORY) {
+      return;
+    }
+    for (const [id, item] of this.pendingElicitations.entries()) {
+      if (this.pendingElicitations.size <= MAX_PENDING_CHOICE_HISTORY) {
+        break;
+      }
+      if (item.resolved) {
+        this.pendingElicitations.delete(id);
+      }
+    }
+  }
+
+  private cancelPendingElicitations(conversationKey?: string): void {
+    for (const pending of this.pendingElicitations.values()) {
+      if (pending.resolved) continue;
+      if (conversationKey && pending.conversationKey !== conversationKey) continue;
+      const detail = conversationKey
+        ? '当前回合已中止，该提问已自动取消。'
+        : '网关正在关闭，该提问已自动取消。';
+      pending.resolved = { outcome: 'cancelled', detail };
+      pending.cleanup?.();
+      pending.resolve({ action: 'cancel' });
+      if (pending.cardMessageId) {
+        const resolvedCard = buildElicitationResolvedCard({
+          outcome: 'cancelled',
+          message: pending.request.message,
+          detail,
+        });
+        void this.feishu.patchCard(pending.cardMessageId, resolvedCard).catch((err) => {
+          console.warn(`[gateway] 更新已取消提问卡片失败: ${formatFeishuError(err)}`);
+        });
+      }
+    }
+    this.pruneResolvedElicitations();
+  }
+
+  private handleSessionInfoUpdate(
+    sessionId: string,
+    info: { title?: string | null; updatedAt?: string | null },
+  ): void {
+    const route = this.sessionRoutes.get(sessionId);
+    if (!route || info.title === undefined) {
+      return;
+    }
+    const existing = this.store.get(route.conversationKey);
+    if (!existing || existing.sessionId !== sessionId) {
+      return;
+    }
+    const nextTitle = info.title?.trim() || undefined;
+    if (existing.sessionTitle === nextTitle) {
+      return;
+    }
+    this.store.set({
+      ...existing,
+      sessionTitle: nextTitle,
+      updatedAt: new Date().toISOString(),
+    });
+  }
+
+  private handleModeChange(sessionId: string, modeId: string): void {
+    const route = this.sessionRoutes.get(sessionId);
+    if (!route) {
+      return;
+    }
+    const existing = this.store.get(route.conversationKey);
+    if (!existing || existing.sessionId !== sessionId || existing.modeId === modeId) {
+      return;
+    }
+    this.store.set({
+      ...existing,
+      modeId,
+      updatedAt: new Date().toISOString(),
+    });
+  }
+
+  private async handleAcpElicitation(
+    ctx: AcpElicitationContext,
+  ): Promise<acp.CreateElicitationResponse> {
+    if (ctx.signal.aborted) {
+      return { action: 'cancel' };
+    }
+    const rootSid = ctx.rootSessionId ?? ctx.sessionId;
+    const route = rootSid ? this.sessionRoutes.get(rootSid) : undefined;
+    if (!route) {
+      return { action: 'decline' };
+    }
+
+    const requestId = randomUUID().replace(/-/g, '').slice(0, 12);
+    const card = buildElicitationCard({ requestId, request: ctx.request });
+    let cardMessageId: string;
+    try {
+      cardMessageId = await this.feishu.sendCard(route.target, card);
+    } catch (err) {
+      console.warn(`[gateway] 发送 ACP 交互提问卡片失败，降级为 decline: ${formatFeishuError(err)}`);
+      return { action: 'decline' };
+    }
+
+    const active = this.inFlight.get(route.conversationKey);
+    active?.onElicitationNotice?.(ctx.request.message);
+
+    return new Promise<acp.CreateElicitationResponse>((resolve) => {
+      const pending: PendingElicitation = {
+        requestId,
+        conversationKey: route.conversationKey,
+        sessionId: rootSid,
+        acpElicitationId: acp.CreateElicitationRequest.isUrl(ctx.request)
+          ? ctx.request.elicitationId
+          : undefined,
+        request: ctx.request,
+        target: route.target,
+        cardMessageId,
+        resolve,
+      };
+
+      const onAbort = () => {
+        if (pending.resolved) return;
+        const detail = '请求已被取消或中断。';
+        pending.resolved = { outcome: 'cancelled', detail };
+        pending.cleanup?.();
+        resolve({ action: 'cancel' });
+        const resolvedCard = buildElicitationResolvedCard({
+          outcome: 'cancelled',
+          message: pending.request.message,
+          detail,
+        });
+        void this.feishu.patchCard(cardMessageId, resolvedCard).catch((err) => {
+          console.warn(`[gateway] 更新已中断提问卡片失败: ${formatFeishuError(err)}`);
+        });
+        this.pruneResolvedElicitations();
+      };
+
+      pending.cleanup = () => {
+        ctx.signal.removeEventListener('abort', onAbort);
+      };
+      ctx.signal.addEventListener('abort', onAbort, { once: true });
+
+      this.pendingElicitations.set(requestId, pending);
+      this.pruneResolvedElicitations();
+    });
+  }
+
+  private async handleAcpElicitationComplete(
+    notification: acp.CompleteElicitationNotification,
+  ): Promise<void> {
+    for (const pending of this.pendingElicitations.values()) {
+      if (pending.resolved || pending.acpElicitationId !== notification.elicitationId) {
+        continue;
+      }
+      const detail = '服务端已确认外部授权/交互完成。';
+      pending.resolved = { outcome: 'completed', detail };
+      pending.cleanup?.();
+      pending.resolve({ action: 'accept' });
+      if (pending.cardMessageId) {
+        const resolvedCard = buildElicitationResolvedCard({
+          outcome: 'completed',
+          message: pending.request.message,
+          detail,
+        });
+        await this.feishu.patchCard(pending.cardMessageId, resolvedCard).catch((err) => {
+          console.warn(`[gateway] 更新已完成授权卡片失败: ${formatFeishuError(err)}`);
+        });
+      }
+    }
+    this.pruneResolvedElicitations();
+  }
+
+  private handleElicitationCardAction(
+    event: FeishuCardActionTriggerEvent,
+    value: Record<string, unknown> | null,
+  ): FeishuCardCallbackResponse | null {
+    let requestId =
+      value?.kind === ACP_ELICITATION_ACTION && typeof value.requestId === 'string'
+        ? value.requestId
+        : '';
+    let actionMode =
+      value?.kind === ACP_ELICITATION_ACTION
+        ? (value.action as ElicitationCallbackMode | undefined)
+        : undefined;
+
+    // Fallback: match Card 2.0 form submission by card message ID if action.value wasn't propagated.
+    if (!requestId && (event.action?.form_value || event.action?.name === 'elicitation_submit')) {
+      const msgId = event.context?.open_message_id ?? event.open_message_id;
+      if (msgId) {
+        for (const item of this.pendingElicitations.values()) {
+          if (item.cardMessageId === msgId) {
+            requestId = item.requestId;
+            actionMode = 'form_submit';
+            break;
+          }
+        }
+      }
+    }
+
+    if (!requestId) {
+      return null;
+    }
+
+    const pending = this.pendingElicitations.get(requestId);
+    if (!pending) {
+      return {
+        toast: { type: 'warning', content: '该提问卡片已过期或任务已结束' },
+      };
+    }
+
+    if (pending.resolved) {
+      return {
+        toast: { type: 'info', content: '该提问已处理，无需重复提交' },
+        card: {
+          type: 'raw',
+          data: buildElicitationResolvedCard({
+            outcome: pending.resolved.outcome,
+            message: pending.request.message,
+            summaryLines: pending.resolved.summaryLines,
+            detail: pending.resolved.detail,
+          }),
+        },
+      };
+    }
+
+    if (actionMode === 'decline') {
+      const detail = '已跳过此次提问，已通知 Antigravity 继续。';
+      pending.resolved = { outcome: 'declined', detail };
+      pending.cleanup?.();
+      pending.resolve({ action: 'decline' });
+      this.pruneResolvedElicitations();
+      return {
+        toast: { type: 'info', content: '已跳过该提问' },
+        card: {
+          type: 'raw',
+          data: buildElicitationResolvedCard({
+            outcome: 'declined',
+            message: pending.request.message,
+            detail,
+          }),
+        },
+      };
+    }
+
+    if (actionMode === 'accept_url') {
+      const detail = '已确认完成，Antigravity 正在继续执行。';
+      pending.resolved = { outcome: 'accepted', detail };
+      pending.cleanup?.();
+      pending.resolve({ action: 'accept' });
+      this.pruneResolvedElicitations();
+      return {
+        toast: { type: 'success', content: '已确认提交' },
+        card: {
+          type: 'raw',
+          data: buildElicitationResolvedCard({
+            outcome: 'accepted',
+            message: pending.request.message,
+            detail,
+          }),
+        },
+      };
+    }
+
+    if (actionMode === 'quick_select') {
+      const fieldName = typeof value?.fieldName === 'string' ? value.fieldName : '';
+      const optionValue = typeof value?.optionValue === 'string' ? value.optionValue : '';
+      const optionLabel =
+        typeof value?.optionLabel === 'string' && value.optionLabel.trim()
+          ? value.optionLabel.trim()
+          : optionValue;
+      if (!fieldName || !optionValue) {
+        return { toast: { type: 'warning', content: '无效的选项参数' } };
+      }
+      const summaryLines = [`- 已选择：**${optionLabel}**`];
+      pending.resolved = { outcome: 'accepted', summaryLines };
+      pending.cleanup?.();
+      pending.resolve({
+        action: 'accept',
+        content: { [fieldName]: optionValue },
+      });
+      this.pruneResolvedElicitations();
+      return {
+        toast: { type: 'success', content: `已选择：${optionLabel.slice(0, 30)}` },
+        card: {
+          type: 'raw',
+          data: buildElicitationResolvedCard({
+            outcome: 'accepted',
+            message: pending.request.message,
+            summaryLines,
+          }),
+        },
+      };
+    }
+
+    if (actionMode === 'form_submit') {
+      if (!acp.CreateElicitationRequest.isForm(pending.request)) {
+        pending.resolved = { outcome: 'accepted' };
+        pending.cleanup?.();
+        pending.resolve({ action: 'accept' });
+        this.pruneResolvedElicitations();
+        return {
+          toast: { type: 'success', content: '已提交回答' },
+          card: {
+            type: 'raw',
+            data: buildElicitationResolvedCard({
+              outcome: 'accepted',
+              message: pending.request.message,
+            }),
+          },
+        };
+      }
+
+      const rawForm = (event.action?.form_value ?? {}) as Record<string, unknown>;
+      const coerced = coerceElicitationFormValues(pending.request.requestedSchema, rawForm);
+      if (coerced.missingRequired.length > 0) {
+        return {
+          toast: {
+            type: 'warning',
+            content: `请先填写必填项：${coerced.missingRequired.slice(0, 2).join('、')}`,
+          },
+        };
+      }
+      if (Object.keys(coerced.content).length === 0) {
+        return {
+          toast: {
+            type: 'warning',
+            content: '请先选择至少一个选项或填写回答内容',
+          },
+        };
+      }
+
+      pending.resolved = {
+        outcome: 'accepted',
+        summaryLines: coerced.summaryLines,
+      };
+      pending.cleanup?.();
+      pending.resolve({
+        action: 'accept',
+        content: coerced.content,
+      });
+      this.pruneResolvedElicitations();
+      return {
+        toast: { type: 'success', content: '已提交回答' },
+        card: {
+          type: 'raw',
+          data: buildElicitationResolvedCard({
+            outcome: 'accepted',
+            message: pending.request.message,
+            summaryLines: coerced.summaryLines,
+          }),
+        },
+      };
+    }
+
+    return { toast: { type: 'warning', content: '无效的提问卡片操作' } };
+  }
+
   private async handleCardAction(
     event: FeishuCardActionTriggerEvent,
   ): Promise<FeishuCardCallbackResponse> {
     const value = parseCardActionValue(event.action?.value);
+    const elicitationResp = this.handleElicitationCardAction(event, value);
+    if (elicitationResp) {
+      return elicitationResp;
+    }
+
     if (!value || value.kind !== INBOUND_MODE_CHOICE_ACTION) {
       return {};
     }
@@ -589,13 +1000,22 @@ export class FeishuAcpGateway {
       sessionId: record.sessionId,
       modelId: record.modelId,
       thoughtLevel: record.thoughtLevel,
+      modeId: record.modeId,
+      additionalDirectories: record.additionalDirectories,
     });
+    const nextDirs =
+      ensured.additionalDirectories !== undefined
+        ? ensured.additionalDirectories
+        : record.additionalDirectories;
     const updated: ConversationSessionRecord = {
       conversationKey,
       sessionId: ensured.sessionId,
       cwd: record.cwd,
+      ...(nextDirs && nextDirs.length > 0 ? { additionalDirectories: nextDirs } : {}),
       modelId: ensured.currentModelId ?? record.modelId,
       thoughtLevel: ensured.currentThoughtLevel,
+      modeId: ensured.currentModeId ?? record.modeId,
+      sessionTitle: ensured.sessionTitle ?? record.sessionTitle,
       updatedAt: new Date().toISOString(),
     };
     this.store.set(updated);
@@ -610,6 +1030,7 @@ export class FeishuAcpGateway {
       return;
     }
     active.cancelRequested = true;
+    this.cancelPendingElicitations(turn.conversationKey);
     if (active.sessionId) {
       await this.acp.cancel(active.sessionId);
     }
@@ -622,20 +1043,29 @@ export class FeishuAcpGateway {
 
     switch (command.type) {
       case 'help': {
-        await this.feishu.sendText(target, buildHelpText(this.config.defaultCwd));
+        const commands = this.acp.getAvailableCommands?.(record.sessionId);
+        await this.feishu.sendText(target, buildHelpText(this.config.defaultCwd, commands));
         return;
       }
 
       case 'status': {
         const running = this.inFlight.has(turn.conversationKey) ? '运行中' : '空闲';
         const scopeLabel = turn.chatType === 'p2p' ? '私聊话题 1:1 绑定' : '群聊 1:1 绑定';
+        const agentInfo = this.acp.getAgentInfo?.();
+        const extraDirs = record.additionalDirectories ?? [];
         const lines = [
           `版本/发布：${this.config.version} (${this.config.releaseId}) | PID: ${process.pid}`,
+          ...(agentInfo
+            ? [`ACP 服务端：${agentInfo.name} v${agentInfo.version}`]
+            : []),
           `绑定模式：${scopeLabel}`,
           `会话 Key：${turn.conversationKey}`,
           `状态：${running}`,
           `ACP Session：${record.sessionId ?? '尚未建立（发送消息或执行 /new 时自动创建）'}`,
+          ...(record.sessionTitle ? [`会话标题：${record.sessionTitle}`] : []),
           `工作目录：${record.cwd}`,
+          ...(extraDirs.length > 0 ? [`附加目录：${extraDirs.join('、')}`] : []),
+          `执行模式：${record.modeId ?? 'auto'}`,
           `当前模型：${record.modelId ?? '默认'}`,
           `思考强度：${record.thoughtLevel ?? '默认'}`,
           `权限模式：--dangerously-skip-permissions + auto-approve（最大权限）`,
@@ -655,6 +1085,7 @@ export class FeishuAcpGateway {
         const resetRecord: ConversationSessionRecord = {
           ...record,
           sessionId: undefined,
+          sessionTitle: undefined,
           updatedAt: new Date().toISOString(),
         };
         try {
@@ -670,7 +1101,10 @@ export class FeishuAcpGateway {
             `已创建新的 Antigravity 会话：${ensured.sessionId}`,
             `会话 Key：${turn.conversationKey}`,
             `工作目录：${createdRecord.cwd}`,
-            `当前模型：${createdRecord.modelId ?? '默认'} | 思考强度：${thoughtDisplay}`,
+            ...(createdRecord.additionalDirectories?.length
+              ? [`附加目录：${createdRecord.additionalDirectories.join('、')}`]
+              : []),
+            `执行模式：${createdRecord.modeId ?? 'auto'} | 当前模型：${createdRecord.modelId ?? '默认'} | 思考强度：${thoughtDisplay}`,
           ];
           await this.feishu.sendText(target, lines.join('\n'));
         } catch (err) {
@@ -698,12 +1132,266 @@ export class FeishuAcpGateway {
           ...record,
           cwd: resolved,
           sessionId: undefined,
+          sessionTitle: undefined,
           updatedAt: new Date().toISOString(),
         });
         await this.feishu.sendText(
           target,
           `工作目录已切换为：${resolved}\n上下文已重置，下条消息将在新目录启动会话。`,
         );
+        return;
+      }
+
+      case 'dir': {
+        const parsedDir = parseDirCommandArgs(command.arg);
+        const currentDirs = [...(record.additionalDirectories ?? [])];
+
+        if (parsedDir.kind === 'list') {
+          const lines = [
+            `主工作目录：${record.cwd}`,
+            currentDirs.length > 0
+              ? `附加工作区目录（${currentDirs.length}）：\n${currentDirs.map((d, i) => `${i + 1}. ${d}`).join('\n')}`
+              : '附加工作区目录：无',
+            '用法：/dir add <目录> | /dir rm <目录> | /dir clear',
+          ];
+          await this.feishu.sendText(target, lines.join('\n'));
+          return;
+        }
+
+        let nextDirs: string[];
+        let summaryText: string;
+
+        if (parsedDir.kind === 'clear') {
+          nextDirs = [];
+          summaryText = '已清空所有附加工作区目录。';
+        } else if (parsedDir.kind === 'add') {
+          const resolved = expandUserPath(parsedDir.path, record.cwd);
+          if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
+            await this.feishu.sendText(target, `目录不存在或不是文件夹：${resolved}`);
+            return;
+          }
+          if (resolved === record.cwd) {
+            await this.feishu.sendText(target, `该目录已是当前主工作目录，无需重复添加：${resolved}`);
+            return;
+          }
+          if (currentDirs.includes(resolved)) {
+            await this.feishu.sendText(target, `附加目录已存在：${resolved}`);
+            return;
+          }
+          nextDirs = [...currentDirs, resolved];
+          summaryText = `已添加附加工作区目录：${resolved}`;
+        } else {
+          const resolved = expandUserPath(parsedDir.path, record.cwd);
+          const idxNum = Number(parsedDir.path);
+          if (
+            Number.isInteger(idxNum) &&
+            idxNum >= 1 &&
+            idxNum <= currentDirs.length
+          ) {
+            const removed = currentDirs[idxNum - 1];
+            nextDirs = currentDirs.filter((_, idx) => idx !== idxNum - 1);
+            summaryText = `已移除附加工作区目录：${removed}`;
+          } else if (currentDirs.includes(resolved)) {
+            nextDirs = currentDirs.filter((d) => d !== resolved);
+            summaryText = `已移除附加工作区目录：${resolved}`;
+          } else {
+            await this.feishu.sendText(target, `未在附加目录列表中找到：${parsedDir.path}`);
+            return;
+          }
+        }
+
+        const nextRecord: ConversationSessionRecord = {
+          ...record,
+          additionalDirectories: nextDirs.length > 0 ? nextDirs : undefined,
+          updatedAt: new Date().toISOString(),
+        };
+        this.store.set(nextRecord);
+
+        if (record.sessionId) {
+          try {
+            await this.ensureConversationSession(turn.conversationKey, nextRecord);
+            summaryText += '\n已同步应用到当前 ACP 会话。';
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            summaryText += `\n（已保存配置，下次会话生效；同步提示：${msg}）`;
+          }
+        }
+        await this.feishu.sendText(target, summaryText);
+        return;
+      }
+
+      case 'mode': {
+        try {
+          const { ensured, record: ensuredRecord } = await this.ensureConversationSession(
+            turn.conversationKey,
+            record,
+          );
+          const modes = ensured.availableModes ?? this.acp.getCachedModes?.() ?? [];
+          if (!command.arg) {
+            const lines = [
+              `当前执行模式：${ensuredRecord.modeId ?? ensured.currentModeId ?? 'default'}`,
+              ...(modes.length > 0
+                ? [
+                    '可用模式：',
+                    ...modes.map(
+                      (m) => `- ${m.id}（${m.name}）${m.description ? `：${m.description}` : ''}`,
+                    ),
+                  ]
+                : ['（当前 ACP 服务端未返回模式列表）']),
+              '切换用法：/mode <模式ID>（例如 /mode plan、/mode auto）',
+            ];
+            await this.feishu.sendText(target, lines.join('\n'));
+            return;
+          }
+
+          const nextMode = await this.acp.setMode(ensured.sessionId, command.arg);
+          this.store.set({
+            ...ensuredRecord,
+            modeId: nextMode,
+            updatedAt: new Date().toISOString(),
+          });
+          await this.feishu.sendText(
+            target,
+            `已切换会话执行模式为：${nextMode}（Session: ${ensured.sessionId}）`,
+          );
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          await this.feishu.sendText(target, `切换执行模式失败：${msg}`);
+        }
+        return;
+      }
+
+      case 'sessions': {
+        try {
+          const showAll = command.arg.trim().toLowerCase() === 'all';
+          const res = await this.acp.listSessions(showAll ? {} : { cwd: record.cwd });
+          const sessions = res.sessions.slice(0, 15);
+          this.lastListedSessions.set(turn.conversationKey, sessions);
+          if (sessions.length === 0) {
+            const hint = showAll
+              ? '未找到可恢复的本地 agy 历史会话。'
+              : `在当前目录 (${record.cwd}) 下未找到历史会话，可尝试发送 \`/sessions all\` 查看全部目录。`;
+            await this.feishu.sendText(target, hint);
+            return;
+          }
+          const lines = [
+            showAll
+              ? `本地可恢复的 agy 会话（最近 ${sessions.length} 条）：`
+              : `当前目录 (${record.cwd}) 可恢复的会话（最近 ${sessions.length} 条）：`,
+            ...sessions.map((s, idx) => {
+              const title = s.title?.trim() || '（无标题）';
+              const shortId = s.sessionId.slice(0, 8);
+              const marker = s.sessionId === record.sessionId ? ' [当前]' : '';
+              const updated = s.updatedAt ? ` · ${s.updatedAt.replace('T', ' ').slice(0, 16)}` : '';
+              return `${idx + 1}. ${title}${marker}\n   ID: ${shortId} (${s.sessionId}) | 目录: ${s.cwd}${updated}`;
+            }),
+            '恢复用法：发送 `/resume <序号>` 或 `/resume <会话ID>` 绑定并恢复对应会话。',
+          ];
+          await this.feishu.sendText(target, lines.join('\n'));
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          await this.feishu.sendText(target, `获取历史会话列表失败：${msg}`);
+        }
+        return;
+      }
+
+      case 'resume': {
+        const arg = command.arg.trim();
+        if (!arg) {
+          await this.feishu.sendText(
+            target,
+            '用法：/resume <会话ID 或 /sessions 返回的序号>\n先发送 `/sessions`（或 `/sessions all`）查看可恢复会话列表。',
+          );
+          return;
+        }
+
+        const cachedList = this.lastListedSessions.get(turn.conversationKey) ?? [];
+        let targetInfo: acp.SessionInfo | undefined;
+        let targetSessionId = arg;
+
+        if (/^\d+$/.test(arg)) {
+          const idx = Number(arg) - 1;
+          if (idx < 0 || idx >= cachedList.length) {
+            await this.feishu.sendText(
+              target,
+              `序号 ${arg} 超出范围，请先发送 \`/sessions\` 查看有效序号。`,
+            );
+            return;
+          }
+          targetInfo = cachedList[idx];
+          targetSessionId = targetInfo.sessionId;
+        } else {
+          targetInfo = cachedList.find(
+            (s) => s.sessionId === arg || s.sessionId.startsWith(arg),
+          );
+          if (targetInfo) {
+            targetSessionId = targetInfo.sessionId;
+          } else {
+            // Best-effort lookup across all listed sessions so prefix IDs and session cwd work even without running /sessions first.
+            try {
+              const all = await this.acp.listSessions({});
+              const matched = all.sessions.find(
+                (s) => s.sessionId === arg || s.sessionId.startsWith(arg),
+              );
+              if (matched) {
+                targetInfo = matched;
+                targetSessionId = matched.sessionId;
+              }
+            } catch {
+              // Fall through and try resuming targetSessionId directly
+            }
+          }
+        }
+
+        const nextCwd = targetInfo?.cwd || record.cwd;
+        const nextDirs =
+          targetInfo?.additionalDirectories && targetInfo.additionalDirectories.length > 0
+            ? targetInfo.additionalDirectories
+            : record.additionalDirectories;
+
+        try {
+          if (record.sessionId && record.sessionId !== targetSessionId) {
+            this.sessionRoutes.delete(record.sessionId);
+            await this.acp.closeSession(record.sessionId);
+          }
+
+          const candidateRecord: ConversationSessionRecord = {
+            ...record,
+            sessionId: targetSessionId,
+            cwd: nextCwd,
+            additionalDirectories: nextDirs,
+            sessionTitle: targetInfo?.title ?? undefined,
+            updatedAt: new Date().toISOString(),
+          };
+          const { ensured, record: resumedRecord } = await this.ensureConversationSession(
+            turn.conversationKey,
+            candidateRecord,
+          );
+          if (!ensured.loaded || ensured.sessionId !== targetSessionId) {
+            // Do not silently bind a brand-new session when user explicitly asked to resume an ID.
+            await this.acp.closeSession(ensured.sessionId);
+            this.store.set(record);
+            await this.feishu.sendText(
+              target,
+              `未能恢复会话 ${targetSessionId}（该会话不存在或不可用），已保持原会话不变。`,
+            );
+            return;
+          }
+
+          const lines = [
+            `已绑定并恢复历史会话：${resumedRecord.sessionId}`,
+            ...(resumedRecord.sessionTitle ? [`会话标题：${resumedRecord.sessionTitle}`] : []),
+            `工作目录：${resumedRecord.cwd}`,
+            ...(resumedRecord.additionalDirectories?.length
+              ? [`附加目录：${resumedRecord.additionalDirectories.join('、')}`]
+              : []),
+            `执行模式：${resumedRecord.modeId ?? 'auto'} | 当前模型：${resumedRecord.modelId ?? '默认'}`,
+          ];
+          await this.feishu.sendText(target, lines.join('\n'));
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          await this.feishu.sendText(target, `恢复历史会话失败：${msg}`);
+        }
         return;
       }
 
@@ -934,6 +1622,9 @@ export class FeishuAcpGateway {
       let thoughtEndedAt: number | null = null;
       let partialText = '';
       let toolEvents: AcpToolEvent[] = [];
+      let planStates: AcpPlanState[] = [];
+      let subagentStates: AcpSubagentState[] = [];
+      let turnNotices: AcpNoticeEvent[] = [];
       let usage: AcpUsageSummary = {};
 
       const computeThoughtElapsedMs = (): number | undefined => {
@@ -986,6 +1677,8 @@ export class FeishuAcpGateway {
         const snapshotPartial = partialText;
         const snapshotTools = toolEvents;
         const snapshotToolLines = formatToolLines(snapshotTools);
+        const snapshotPlanLines = formatPlanLines(planStates);
+        const snapshotSubagentLines = formatSubagentLines(subagentStates);
         const activeCardId = cardId;
         const targetMsgId = cardMessageId;
 
@@ -994,6 +1687,8 @@ export class FeishuAcpGateway {
           const cotBody = formatCotBody({
             thoughtText: snapshotThought,
             toolLines: snapshotToolLines,
+            planLines: snapshotPlanLines,
+            subagentLines: snapshotSubagentLines,
             statusText: snapshotStatus,
             maxBytes: RUNNING_COT_MAX_BYTES,
             truncateMode: 'tail',
@@ -1069,6 +1764,8 @@ export class FeishuAcpGateway {
           thoughtElapsedMs: snapshotThoughtElapsedMs,
           toolLines: snapshotToolLines,
           toolCount: snapshotTools.length,
+          planLines: snapshotPlanLines,
+          subagentLines: snapshotSubagentLines,
           partialText: snapshotPartial,
           cwd: record.cwd,
           modelId: currentModelId,
@@ -1153,6 +1850,13 @@ export class FeishuAcpGateway {
         schedulePatch(true);
       };
 
+      activeTurn.onElicitationNotice = (message) => {
+        const clipped = message.replace(/\r?\n+/g, ' ').trim().slice(0, 40);
+        statusText = `等待你的回答：${clipped || '交互确认'}`;
+        nativeCot?.pushThoughtDelta(`\n\n[等待确认] ${clipped || '等待用户回答'}\n`);
+        schedulePatch(true);
+      };
+
       try {
         const { ensured, record: updatedRecord } = await this.ensureConversationSession(
           turn.conversationKey,
@@ -1222,6 +1926,53 @@ export class FeishuAcpGateway {
               nativeCot?.pushToolEvent(ev);
               schedulePatch();
             },
+            onPlanUpdate: (plans) => {
+              planStates = plans;
+              const items = plans.flatMap((p) => (p.kind === 'items' && p.entries ? p.entries : []));
+              const activeStep = items.find((i) => i.status === 'in_progress');
+              if (activeStep) {
+                const doneCount = items.filter(
+                  (i) => i.status === 'completed' || i.status === 'done',
+                ).length;
+                statusText = `执行计划 (${doneCount}/${items.length})：${activeStep.content.slice(0, 40)}`;
+              }
+              schedulePatch();
+            },
+            onSubagentUpdate: (sub, all) => {
+              subagentStates = all;
+              const label = sub.title || sub.description || sub.sessionId.slice(0, 8);
+              if (sub.state === 'running') {
+                statusText = `子代理运行中：${label}`;
+                nativeCot?.pushThoughtDelta(`\n\n[子代理] ${label} 开始执行\n`);
+              } else if (sub.state === 'idle') {
+                const outcome = sub.stopReason === 'error' ? '执行失败' : '已完成';
+                statusText = `子代理${outcome}：${label}`;
+                nativeCot?.pushThoughtDelta(`\n\n[子代理] ${label} ${outcome}\n`);
+              }
+              schedulePatch();
+            },
+            onCompactionUpdate: (ev) => {
+              if (ev.status === 'in_progress') {
+                statusText = '正在压缩上下文…';
+                nativeCot?.pushThoughtDelta('\n\n[上下文] 正在压缩历史上下文…\n');
+              } else if (ev.status === 'completed') {
+                statusText = '上下文压缩完成';
+                nativeCot?.pushThoughtDelta('\n\n[上下文] 历史上下文压缩完成\n');
+              } else if (ev.status === 'failed') {
+                statusText = '上下文压缩失败';
+                nativeCot?.pushThoughtDelta(
+                  `\n\n[上下文] 压缩失败${ev.error ? `：${ev.error}` : ''}\n`,
+                );
+              }
+              schedulePatch(true);
+            },
+            onNotice: (notice) => {
+              turnNotices = [...turnNotices, notice];
+              nativeCot?.pushThoughtDelta(
+                `\n\n[提示/${notice.severity}] ${notice.title}${notice.description ? `：${notice.description}` : ''}\n`,
+              );
+              schedulePatch();
+            },
             onUsage: (u) => {
               usage = u;
             },
@@ -1261,6 +2012,14 @@ export class FeishuAcpGateway {
         const finalThoughtElapsedMs = thoughtStartedAt
           ? Math.max(1, (thoughtEndedAt ?? Date.now()) - thoughtStartedAt)
           : undefined;
+        const mergedUsage: AcpUsageSummary = {
+          ...usage,
+          ...result.usage,
+        };
+        const finalNotices =
+          'notices' in result && Array.isArray(result.notices) && result.notices.length > 0
+            ? result.notices
+            : turnNotices;
 
         const finalCard = buildFinalCard({
           status: isCancelled ? 'cancelled' : 'completed',
@@ -1271,8 +2030,9 @@ export class FeishuAcpGateway {
           cwd: record.cwd,
           modelId: currentModelId,
           thoughtLevel: currentThoughtLevel,
-          usage: result.usage.totalTokens ? result.usage : usage,
+          usage: mergedUsage,
           toolEvents: result.toolEvents,
+          notices: finalNotices,
           attachmentNotes: chunks.length === 1 ? attachmentNotes : undefined,
           partLabel: chunks.length > 1 ? `1/${chunks.length}` : undefined,
           forCardKit: Boolean(cardId),
